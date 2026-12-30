@@ -1,3 +1,5 @@
+import { useContext } from "react";
+import { IsolateOperativeField } from "./AnatomyVisibility";
 import type { ReactNode } from "react";
 import { AnatomicalRegionFrame } from "./AnatomicalRegistry";
 import {
@@ -31,6 +33,7 @@ export function PatientAnatomyFrame({ children }: { children: ReactNode }) {
  * It intentionally stays subdued so procedure-specific construction remains legible.
  */
 export function CalibratedInternalAnatomy({ faded = true }: { faded?: boolean }) {
+  if (useContext(IsolateOperativeField)) return null;
   return (
     <PatientAnatomyFrame>
       <group position={[0, 0.32, -0.42]} scale={[0.36, 0.58, 0.5]}>

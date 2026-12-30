@@ -1,6 +1,7 @@
 export type WorkflowTone = "info" | "success" | "warning" | "error";
 
 export interface GeminiUsageSummary {
+  provider?: "OpenAI";
   usedTokens: number;
   limitTokens: number;
   responses: number;
@@ -35,6 +36,7 @@ export function summarizeGeminiUsage(
     if (usedTokens === undefined || limitTokens === undefined) continue;
     const responses = nonNegativeNumber(detail?.geminiTokenResponses) ?? 0;
     const next: GeminiUsageSummary = {
+      ...(detail?.aiProvider === "openai" ? { provider: "OpenAI" as const } : {}),
       usedTokens,
       limitTokens,
       responses,
@@ -46,7 +48,7 @@ export function summarizeGeminiUsage(
 }
 
 export function formatGeminiUsage(usage: GeminiUsageSummary): string {
-  return `Gemini ${formatTokenCount(usage.usedTokens)} / ${formatTokenCount(usage.limitTokens)} · ${usage.percent}%`;
+  return `${usage.provider ?? "Gemini"} ${formatTokenCount(usage.usedTokens)} / ${formatTokenCount(usage.limitTokens)} · ${usage.percent}%`;
 }
 
 export function operationPresentation(
@@ -128,6 +130,12 @@ function describeOperation(detail: Record<string, unknown> | undefined): { runni
       completed: "Reference material was collected.",
     };
   }
+  if (provider.startsWith("openai:")) {
+    return {
+      running: "OpenAI is working on the current anatomy task.",
+      completed: "OpenAI returned a result for this step.",
+    };
+  }
   if (/generatecontent|gemini/i.test(action) || /gemini/i.test(provider)) {
     return {
       running: "Gemini is working on the current anatomy task.",
@@ -147,7 +155,7 @@ function describeFailure(message: string): FailurePresentation {
   if (/renderer startup|browserType\.launch|failed to launch (?:browser|chromium)|browser\.newPage|target page, context or browser has been closed/i.test(message)) {
     return {
       headline: "The renderer could not start",
-      description: "Chromium could not start a browser page. This is a renderer infrastructure issue, so Gemini will not rewrite the generated scene.",
+      description: "Chromium could not start a browser page. This is a renderer infrastructure issue, so the model will not rewrite the generated scene.",
     };
   }
   if (/page\.waitForFunction|render readiness|did not reach render readiness|generated surgical module.*ready/i.test(message)) {
@@ -158,8 +166,8 @@ function describeFailure(message: string): FailurePresentation {
   }
   if (/gemini token budget|token budget reached/i.test(message)) {
     return {
-      headline: "This project reached its Gemini token budget",
-      description: "No further Gemini requests will be made for this project until its budget is changed.",
+      headline: "This project reached its AI token budget",
+      description: "No further AI requests will be made for this project until its budget is changed.",
     };
   }
   if (/\b403\b|\b401\b|iap|unauthori[sz]ed|access denied/i.test(message)) {

@@ -2,6 +2,7 @@ import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { OrbitControls, useProgress } from "@react-three/drei";
 import { Component, Suspense, type ErrorInfo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
+import { FadeTissue, startsWithFadedTissue, IsolateOperativeField, isCloseCutaway } from "./AnatomyVisibility";
 import { OperatingRoom } from "./OperatingRoom";
 import { DEFAULT_OPERATING_ROOM_STATE } from "./OperatingRoomState";
 import type { SurgicalModuleDefinition, SurgicalSceneComponent } from "./types";
@@ -61,30 +62,30 @@ declare global {
   }
 }
 
-function CameraRig({ definition, stepId, viewId }: { definition: SurgicalModuleDefinition; stepId: string; viewId: string }) {
-  const { camera } = useThree();
-  const orbitRef = useRef<any>(null);
-  const step = definition.steps.find((candidate) => candidate.id === stepId) ?? definition.steps[0]!;
-  const view = definition.qaViews.find((candidate) => candidate.id === viewId);
-  const viewedStep = definition.steps.find((candidate) => candidate.id === view?.stepId) ?? step;
-
+function CameraRig({ step, viewId }: { step: SurgicalModuleDefinition["steps"][number]; viewId: string }) {
+  const { camera, invalidate } = useThree();
+  const orbitRef = useRef<React.ComponentRef<typeof OrbitControls>>(null);
   useEffect(() => {
-    camera.up.set(0, 0, -1);
-    camera.position.fromArray([...viewedStep.camera.position]);
+    // In an oblique close-up the old screen roll followed the camera azimuth.
+    // Project the patient head axis onto the image plane instead.
+    if (isCloseCutaway(step)) camera.up.set(0, 1, 0);
+    else camera.up.set(0, 0, -1);
+    camera.position.fromArray([...step.camera.position]);
     if (camera instanceof THREE.PerspectiveCamera) {
-      camera.fov = viewedStep.camera.fov;
+      camera.fov = step.camera.fov;
       camera.updateProjectionMatrix();
     }
     const orbit = orbitRef.current as { target: THREE.Vector3; update(): void } | null;
-    orbit?.target.fromArray([...viewedStep.camera.target]);
+    orbit?.target.fromArray([...step.camera.target]);
     orbit?.update();
     if (window.__SEEIN_RENDER_STATE__) {
       window.__SEEIN_RENDER_STATE__.cameraSettled = true;
       window.__SEEIN_RENDER_STATE__.stableFrames = 0;
       window.__SEEIN_RENDER_STATE__.stateId = step.id;
-      window.__SEEIN_RENDER_STATE__.viewId = view?.id ?? "";
+      window.__SEEIN_RENDER_STATE__.viewId = viewId;
     }
-  }, [camera, step.id, view?.id, viewedStep]);
+    invalidate();
+  }, [camera, step, viewId, invalidate]);
 
   // OrbitControls rewrites camera orientation on each damped frame. Reapply
   // the atlas screen convention so cephalad remains at the top of the view.
@@ -92,7 +93,7 @@ function CameraRig({ definition, stepId, viewId }: { definition: SurgicalModuleD
     const orbit = orbitRef.current as { target: THREE.Vector3 } | null;
     if (!orbit) return;
     camera.lookAt(orbit.target);
-    camera.rotateZ(Math.PI);
+    if (!isCloseCutaway(step)) camera.rotateZ(Math.PI);
   });
 
   return (
@@ -102,7 +103,7 @@ function CameraRig({ definition, stepId, viewId }: { definition: SurgicalModuleD
       enableDamping
       dampingFactor={0.075}
       enablePan={false}
-      minDistance={3}
+      minDistance={isCloseCutaway(step) ? 0.18 : 3}
       maxDistance={40}
     />
   );
@@ -185,12 +186,13 @@ export function AtlasModuleHost({
   const [stepId, setStepId] = useState(
     definition.steps.some((step) => step.id === requestedStep) ? requestedStep : definition.steps[0]!.id,
   );
-  const [showLabels, setShowLabels] = useState(
-    qaMode ? false : definition.steps.find((step) => step.id === requestedStep)?.showLabels ?? true,
-  );
-  const [transparentPatient, setTransparentPatient] = useState(
-    definition.steps.find((step) => step.id === requestedStep)?.transparentPatient ?? true,
-  );
+  const step = definition.steps.find((candidate) => candidate.id === stepId) ?? definition.steps[0]!;
+  const close = isCloseCutaway(step);
+  const [fade, setFade] = useState(startsWithFadedTissue(step));
+  const [isolated, setIsolated] = useState(close);
+  const [reset, setReset] = useState(0);
+  const [showLabels, setShowLabels] = useState(!qaMode && !close && step.showLabels);
+  const [transparentPatient, setTransparentPatient] = useState(step.transparentPatient);
   const [showStepDetails, setShowStepDetails] = useState(false);
   const [sceneMounted, setSceneMounted] = useState(false);
   const markSceneMounted = useMemo(() => () => setSceneMounted(true), []);
@@ -206,19 +208,20 @@ export function AtlasModuleHost({
       renderState: window.__SEEIN_RENDER_STATE__,
     }, "*");
   }, []);
-  const step = definition.steps.find((candidate) => candidate.id === stepId) ?? definition.steps[0]!;
-
   const chooseStep = (nextId: string) => {
     const next = definition.steps.find((candidate) => candidate.id === nextId);
     if (!next) return;
     setStepId(next.id);
-    setShowLabels(qaMode ? false : next.showLabels);
+    setFade(startsWithFadedTissue(next));
+    setIsolated(isCloseCutaway(next));
+    setShowLabels(!qaMode && !isCloseCutaway(next) && next.showLabels);
+    setReset(value => value + 1);
     setTransparentPatient(next.transparentPatient);
     setShowStepDetails(false);
   };
 
   return (
-    <main className="atlas-shell" style={{ background: definition.background }}>
+    <main className="atlas-shell" data-close={close} style={{ background: definition.background }}>
       <style>{ATLAS_UI_STYLES}</style>
       <Canvas
         shadows={renderProfile.shadows}
@@ -252,16 +255,22 @@ export function AtlasModuleHost({
         />
         <directionalLight position={[-8, -2, 7]} intensity={1.25} color="#bcdad8" />
         <Suspense fallback={null}>
-          {renderProfile.showOperatingRoom && <OperatingRoom state={DEFAULT_OPERATING_ROOM_STATE} />}
+          {renderProfile.showOperatingRoom && !isolated && <OperatingRoom state={DEFAULT_OPERATING_ROOM_STATE} />}
           <SceneErrorBoundary onError={reportSceneFailure}>
-            <Scene activeStepId={stepId} showLabels={showLabels} transparentPatient={transparentPatient} />
+            <IsolateOperativeField.Provider value={isolated}>
+              <FadeTissue.Provider value={fade}>
+                <Scene activeStepId={stepId} showLabels={showLabels} transparentPatient={transparentPatient} />
+              </FadeTissue.Provider>
+            </IsolateOperativeField.Provider>
             <SceneMountedProbe onMounted={markSceneMounted} />
           </SceneErrorBoundary>
         </Suspense>
-        <CameraRig definition={definition} stepId={stepId} viewId={requestedView} />
+        {close && <directionalLight position={[4, -5, 5]} intensity={3.2} color="#fff5eb" />}
+        <CameraRig key={reset} step={step} viewId={definition.qaViews.find(v => v.id === requestedView && v.stepId === stepId)?.id ?? ""} />
         <ReadinessProbe sceneMounted={sceneMounted} qaMode={qaMode} />
       </Canvas>
 
+      {!qaMode && <>
       <header className="atlas-head">
         <div className="atlas-head__card">
           <div className="atlas-kicker">Surgical atlas · {definition.laterality}</div>
@@ -307,12 +316,23 @@ export function AtlasModuleHost({
       </nav>
 
       <div className="atlas-tools">
-        <button type="button" aria-pressed={transparentPatient} onClick={() => setTransparentPatient((value) => !value)}>{transparentPatient ? "Cutaway on" : "Cutaway off"}</button>
+        <button type="button" onClick={() => setReset(value => value + 1)}>Reset view</button>
+        {close && (
+          <button type="button" aria-pressed={fade} onClick={() => setFade(value => !value)}>
+            {fade ? "Restore tissue" : "Fade tissue"}
+          </button>
+        )}
+        {close ? (
+          <button type="button" aria-pressed={!isolated} onClick={() => setIsolated(value => !value)}>
+            {isolated ? "Show context" : "Hide context"}
+          </button>
+        ) : <button type="button" aria-pressed={transparentPatient} onClick={() => setTransparentPatient((value) => !value)}>{transparentPatient ? "Cutaway on" : "Cutaway off"}</button>}
         <button type="button" aria-pressed={showLabels} onClick={() => setShowLabels((value) => !value)}>{showLabels ? "Labels on" : "Labels off"}</button>
       </div>
 
       <div className="atlas-orientation atlas-orientation--cephalad">Cephalad ↑</div>
       <div className="atlas-orientation atlas-orientation--patient">Patient left</div>
+      </>}
     </main>
   );
 }
@@ -328,7 +348,7 @@ const ATLAS_UI_STYLES = `
   }
   .atlas-head { position: absolute; inset: 18px 20px auto; display: flex; align-items: flex-start; pointer-events: none; }
   .atlas-head__card {
-    width: min(720px, calc(100% - 270px));
+    width: min(720px, calc(100% - 350px));
     padding: 11px 14px;
     border: 1px solid rgba(180, 226, 218, .2);
     border-radius: 12px;
@@ -388,8 +408,12 @@ const ATLAS_UI_STYLES = `
   .atlas-orientation--cephalad { top: 18px; left: 50%; transform: translateX(-50%); }
   .atlas-orientation--patient { top: 50%; right: 20px; transform: rotate(90deg) translateX(50%); transform-origin: right top; }
 
+  .atlas-shell[data-close="true"] .atlas-orientation,
+  .atlas-shell[data-close="true"] .atlas-head { display: none; }
+  .atlas-shell[data-close="true"] .atlas-step-card__toggle { display: block; }
+  .atlas-shell[data-close="true"] .atlas-step-card[data-expanded="false"] .atlas-step-card__body { display: none; }
   @media (max-width: 900px) {
-    .atlas-head__card { width: calc(100% - 250px); }
+    .atlas-head__card { width: calc(100% - 340px); }
     .atlas-head h1 { font-size: 16px; }
     .atlas-step-card { width: min(310px, calc(100% - 280px)); }
   }
@@ -400,9 +424,9 @@ const ATLAS_UI_STYLES = `
     .atlas-head h1 { display: -webkit-box; overflow: hidden; margin-top: 3px; font-size: 15px; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
     .atlas-head p { display: none; }
     .atlas-kicker { font-size: 8px; letter-spacing: .14em; }
-    .atlas-tools { top: 12px; right: 12px; }
+    .atlas-tools { top: 12px; right: 12px; gap: 4px; }
     .atlas-tools button { padding: 7px 9px; font-size: 10px; }
-    .atlas-orientation--cephalad { top: 20px; left: 12px; transform: none; font-size: 8px; }
+    .atlas-orientation--cephalad { display: none; }
     .atlas-orientation--patient { display: none; }
     .atlas-step-card {
       right: 12px;

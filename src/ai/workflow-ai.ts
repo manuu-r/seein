@@ -1,3 +1,4 @@
+import { OpenAIClient, type WorkflowRequest } from "./openai.js";
 import fs from "node:fs/promises";
 import {
   GoogleGenAI,
@@ -13,7 +14,7 @@ import {
   type SurgicalModuleRecoveryContext,
   type SurgicalModuleSource,
 } from "../atlas/module-contracts.js";
-import { anatomicalRegistryPromptReference } from "../atlas/anatomical-registry.js";
+import { anatomicalRegistryPromptReference, requiredAtlasStructureIds } from "../atlas/anatomical-registry.js";
 import type { SurgicalAtlasLibraryEntry } from "../atlas/module-library.js";
 import type { Config } from "../config.js";
 import {
@@ -99,6 +100,7 @@ export interface WorkflowAI {
     referenceImages?: PlannerReferenceImage[],
     reusableAtlas?: SurgicalAtlasLibraryEntry[],
     recovery?: SurgicalModuleRecoveryContext,
+    abortSignal?: AbortSignal,
   ): Promise<SurgicalModuleSource>;
   inspect(
     manifest: SceneManifest,
@@ -109,7 +111,7 @@ export interface WorkflowAI {
   ): Promise<Inspection>;
 }
 
-export class GeminiWorkflowAI implements WorkflowAI {
+export class ProviderWorkflowAI implements WorkflowAI {
   readonly identity: string;
   readonly researchIdentity: string;
   readonly synthesisIdentity: string;
@@ -118,9 +120,21 @@ export class GeminiWorkflowAI implements WorkflowAI {
   readonly clarificationIdentity: string;
   readonly deepResearchIdentity: string;
   readonly referenceResearchIdentity: string;
-  private readonly ai: GoogleGenAI;
+  private readonly ai: GoogleGenAI | OpenAIClient;
 
   constructor(private readonly config: Config) {
+    if (config.AI_PROVIDER === "openai") {
+      this.ai = new OpenAIClient(config.OPENAI_API_KEY ?? "", config.OPENAI_MODEL);
+      this.identity = `openai:${config.OPENAI_MODEL}:v1`;
+      this.researchIdentity = `${this.identity}:research`;
+      this.synthesisIdentity = `${this.identity}:synthesis`;
+      this.moduleIdentity = `${this.identity}:module`;
+      this.inspectionIdentity = `${this.identity}:inspection`;
+      this.clarificationIdentity = `${this.identity}:clarification`;
+      this.deepResearchIdentity = `${this.identity}:perspective`;
+      this.referenceResearchIdentity = `${this.identity}:no-image-search`;
+      return;
+    }
     if (!config.GEMINI_API_KEY) throw new Error("GEMINI_API_KEY is required: no fixture AI is available at runtime");
     this.ai = new GoogleGenAI({ apiKey: config.GEMINI_API_KEY });
     this.identity = `gemini:${config.GEMINI_RESEARCH_MODEL}:${config.GEMINI_REFERENCE_MODEL}:${config.GEMINI_PLANNER_MODEL}:${config.GEMINI_INSPECTOR_MODEL}`;
@@ -250,6 +264,8 @@ ${grounded.text ?? ""}`,
   }
 
   async researchReferences(intent: IntentFrame, agenda: ResearchAgenda): Promise<ReferenceDiscovery> {
+    // OpenAI web citations are documents. Firecrawl handles image discovery separately.
+    if (this.ai instanceof OpenAIClient) return { references: [] };
     const result = await this.generateContent({
       model: this.config.GEMINI_REFERENCE_MODEL,
       contents: `${SURGICAL_ANATOMY_MANDATE}
@@ -345,8 +361,10 @@ ${grounded.text ?? ""}`,
     referenceImages: PlannerReferenceImage[] = [],
     reusableAtlas: SurgicalAtlasLibraryEntry[] = [],
     recovery?: SurgicalModuleRecoveryContext,
+    abortSignal?: AbortSignal,
   ): Promise<SurgicalModuleSource> {
     const anatomicalRegistry = anatomicalRegistryPromptReference();
+    const requiredIds = requiredAtlasStructureIds(prompt);
     const modulePrompt = `${SURGICAL_ANATOMY_MANDATE}
 
 Write a complete React Three Fiber surgical-atlas scene module for this surgeon request:
@@ -446,6 +464,9 @@ Construction requirements:
 - Every definition.structures entry must represent geometry actually present in source, and its studyId must be one of the approved dossier object-study IDs. Cover every intent must-have requirement.
 - Every definition.structures entry must have exactly one definition.placements entry. Every placement, including registered entries, must list at least two stable anatomical anchorIds; never return an empty or one-item anchorIds array. Use basis="registered" when its centre/size comes from the surgical-atlas catalogue or a matching accepted entry. Use basis="research-derived" for a new part and explain its evidence-grounded relative placement. The source geometry must use the same frame and coordinates recorded in metadata.
 - Use showLabels only to toggle AnatomyLabel components. Use transparentPatient to control body/cutaway exposure.
+- Before returning the module, check each registered structure against its actual JSX. Use literal, unaliased calls with the exact registered ID as the first argument for absolute control points or a literal RegisteredStructureFrame id for local geometry. Indirect lookups and dummy references do not meet the contract.
+${requiredIds.length ? `Mandatory structure IDs for this request: ${requiredIds.join(", ")}.
+For EACH ID provide a distinct definition.structures entry, matching definition.placements entry and actual geometry bound to the exact ID in source. Check all three lists even on repair. Structure IDs and studyId values are separate namespaces. Multiple structures may cite the same approved study when it supports each of them. Never fabricate study IDs or supporting evidence. Preserve deep context behind the operative field. Include two articulated SurgicalGrasper instances and a state-dependent showHardware binding. Give the two required operative views descriptive labels containing "operative" at a camera-to-target distance of 3.0 to 3.6 atlas units. Use id="qa-regional-orientation" and label="Regional orientation" for a separate label-free regional overview.` : ""}
 - The source must be self-contained, deterministic, compile as TSX, and normally be 7,000-100,000 characters. No placeholders, TODOs, fake anatomy, remote calls, hidden fallbacks, or fixed procedure-scene aggregate.
 ${referenceImages.length > 0 ? `
 Approved reference images follow. Use them to reconstruct silhouette, topology, branching, tissue planes, relative scale, exposure, and operative viewpoint. Do not trace a single view blindly; resolve it through the approved dossier and preserve stated variation.` : ""}`;
@@ -463,6 +484,7 @@ Approved reference images follow. Use them to reconstruct silhouette, topology, 
       }],
       config: {
         responseMimeType: "application/json",
+        ...(abortSignal ? { abortSignal } : {}),
         responseJsonSchema: toGeminiSurgicalModuleJsonSchema(
           dossier?.objectStudies.map((study) => study.id) ?? [],
         ),
@@ -508,6 +530,7 @@ Approved reference images follow. Use them to reconstruct silhouette, topology, 
       contradictions: context?.contradictions ?? [],
     };
     const result = await this.generateContent({
+      inspection: true,
       model: this.config.GEMINI_INSPECTOR_MODEL,
       contents: [
         {
@@ -524,6 +547,8 @@ Screenshot target: ${JSON.stringify(target)}
 Inspect the rendered visualization against that brief, its generated surgical-module definition, approved visual references, anatomical placement registry, and browser evidence. Judge only what is actually visible in this exact state/view. Explicitly verify label-independent anatomical recognizability; correct laterality and viewing orientation; topology, branching, attachment, containment, adjacency and scale; tissue-plane and depth readability; structures at risk; operative-corridor visibility; instrument relationships when requested; and whether the intended surgical teaching point is visible. Registered placement metadata is authoritative for known centres and nominal sizes; use the rendered screenshot for silhouette, topology, occlusion, depth ordering, tissue/material response, legibility, and semantic judgment.
 
 Return a scored assessment on every inspection. recognizabilityScore asks whether a surgeon can identify the anatomy and operative orientation without relying on labels. domainFidelityScore asks whether landmarks, laterality, topology, relative scale, tissue planes, critical relationships, and procedural logic agree with approved evidence. visualQualityScore covers depth ordering, occlusion management, tissue/material differentiation, lighting, label legibility, and operative-view composition. constructionCompletenessScore asks whether every applicable must-show structure, structure at risk, evaluation criterion, procedure state, branch, and required view is actually present. A pass requires scores of at least ${this.config.WORKFLOW_MIN_RECOGNIZABILITY}, ${this.config.WORKFLOW_MIN_DOMAIN_FIDELITY}, ${this.config.WORKFLOW_MIN_VISUAL_QUALITY}, and ${this.config.WORKFLOW_MIN_CONSTRUCTION_COMPLETENESS} respectively, no required spatial error, and high-confidence visual evidence. Labels, color, or highlights cannot compensate for unrecognizable or missing anatomy. The issue and evidence fields must name the most consequential gap between the observed pixels and the approved acceptance brief.
+
+Select one allowed category for the main visible issue. Use composition for an occluded field, continuity for disconnected structures, and geometry for incorrect shape. Restrict assessment.targetStudyIds to the eight most relevant approved studies at most.
 
 Choose the highest-value correction that moves the observed render toward the approved surgical target. Use targeted-research when anatomical identity, variation, laterality, approach, proportions, topology, or a critical relationship is uncertain or contradicted. Use partial-replan for a generated-source construction, camera, visibility, material, or teaching-sequence defect. Return patch.kind none: the backend always replaces, validates, compiles, renders, and reinspects the complete TSX source. Return pass/none only when the rendered screenshot matches the approved target and every scored gate passes.
 
@@ -550,9 +575,11 @@ Manifest: ${JSON.stringify(manifest)} Placement evidence: ${JSON.stringify(spati
   }
 
   private generateContent(
-    params: Parameters<GoogleGenAI["models"]["generateContent"]>[0],
+    params: WorkflowRequest,
   ) {
-    return recordGeminiResponse(() => this.ai.models.generateContent(params));
+    const client = this.ai;
+    if (client instanceof OpenAIClient) return client.generate(params);
+    return recordGeminiResponse(() => client.models.generateContent({ model: params.model, contents: params.contents, config: params.config }));
   }
 }
 
@@ -560,7 +587,7 @@ Manifest: ${JSON.stringify(manifest)} Placement evidence: ${JSON.stringify(spati
 function mergeGrounding(brief: ResearchBrief, chunks: GroundingChunk[]): ResearchBrief {
   const sources = uniqueBy(
     chunks.flatMap((chunk) => chunk.web?.uri
-      ? [{ url: chunk.web.uri, title: chunk.web.title || "Gemini grounded source", note: "Gemini Google Search grounding source" }]
+      ? [{ url: chunk.web.uri, title: chunk.web.title || "Grounded web source", note: "Web search citation" }]
       : []),
     (source) => source.url,
   );
@@ -620,8 +647,8 @@ function mergePerspectiveGrounding(
       .filter((chunk): chunk is GroundingChunk & { web: { uri: string; title?: string } } => Boolean(chunk.web?.uri))
       .map((chunk) => ({
         url: chunk.web.uri,
-        title: chunk.web.title || "Gemini grounded source",
-        note: "Gemini Google Search grounding source",
+        title: chunk.web.title || "Grounded web source",
+        note: "Web search citation",
       })),
     (source) => source.url,
   );

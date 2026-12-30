@@ -716,7 +716,7 @@ function renderGeminiUsage(rows: ActivityRow[]): void {
   }
   workflowTokens.hidden = false;
   workflowTokens.textContent = formatGeminiUsage(usage);
-  workflowTokens.title = `${usage.responses} Gemini response${usage.responses === 1 ? "" : "s"} metered for this project`;
+  workflowTokens.title = `${usage.responses} ${usage.provider ?? "Gemini"} response${usage.responses === 1 ? "" : "s"} metered for this project`;
 }
 
 function renderCaptureGallery(events: ProjectEvent[]): void {
@@ -1183,6 +1183,15 @@ function renderResearchDossier(projectId: string, dossier: ResearchDossier | und
       confidence.className = "confidence";
       confidence.dataset.level = finding.confidence;
       confidence.textContent = `${finding.confidence} confidence`;
+      for (const url of finding.sourceUrls) {
+        if (!/^https?:\/\//i.test(url)) continue;
+        const citation = document.createElement("a");
+        citation.href = url;
+        citation.target = "_blank";
+        citation.rel = "noreferrer";
+        citation.textContent = hostname(url);
+        claim.append(" ", citation);
+      }
       item.append(confidence, claim, why);
       findings.append(item);
     }

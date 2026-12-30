@@ -30,6 +30,9 @@ const ConfigSchema = z.object({
   // Polling endpoints swamp Docker logs and hide the expensive operations. They
   // remain opt-in for low-level HTTP troubleshooting.
   LOG_HTTP_REQUESTS: DisabledBooleanString,
+  AI_PROVIDER: z.enum(["gemini", "openai"]).default("gemini"),
+  OPENAI_API_KEY: z.string().trim().optional(),
+  OPENAI_MODEL: z.string().trim().min(1).default("gpt-5.6-terra"),
   GEMINI_API_KEY: z.string().optional(),
   GEMINI_RESEARCH_MODEL: z.string().default("gemini-3.7-flash"),
   GEMINI_REFERENCE_MODEL: z.string().default("gemini-3.1-flash-image"),
@@ -86,6 +89,9 @@ export type Config = ReturnType<typeof loadConfig>;
 
 export function loadConfig(overrides: NodeJS.ProcessEnv = process.env) {
   const config = ConfigSchema.parse(overrides);
+  if (config.AI_PROVIDER === "openai" && config.REFERENCE_SEARCH_DRIVER === "gemini") {
+    throw new Error("OpenAI supports REFERENCE_SEARCH_DRIVER=firecrawl or none");
+  }
   return {
     ...config,
     DATA_ROOT: path.resolve(config.DATA_ROOT),

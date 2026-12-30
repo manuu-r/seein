@@ -1,5 +1,6 @@
+import { FadeTissue } from "./AnatomyVisibility";
 import { Html } from "@react-three/drei";
-import { useEffect, useMemo } from "react";
+import { useContext, useEffect, useMemo } from "react";
 import * as THREE from "three";
 import type { AtlasPoint } from "./types";
 
@@ -185,7 +186,8 @@ export function ProfiledOrgan({
       for (let side = 0; side < radialSegments; side += 1) {
         const a = ring * columns + side;
         const b = (ring + 1) * columns + side;
-        indices.push(a, b, a + 1, b, b + 1, a + 1);
+        // In a Frenet frame, increasing angle crossed with forward travel points outward.
+        indices.push(a, a + 1, b, b, a + 1, b + 1);
       }
     }
     const startPole = positions.length / 3;
@@ -360,7 +362,7 @@ export function LoftedOrgan({
 export function SculptedSheet({
   rows,
   color,
-  opacity = 0.72,
+  opacity: originalOpacity = 0.72,
   roughness = 0.82,
   clearcoat = 0.1,
   bumpScale = 0.014,
@@ -374,6 +376,7 @@ export function SculptedSheet({
   bumpScale?: number;
   seed?: number;
 }) {
+  const opacity = useContext(FadeTissue) ? originalOpacity * 0.22 : originalOpacity;
   const columns = rows[0]?.length ?? 0;
   if (rows.length < 2 || columns < 3 || rows.some((row) => row.length !== columns)) {
     throw new Error("SculptedSheet requires at least two equal rows with at least three points each");
@@ -479,7 +482,8 @@ export function TaperedTube({
       for (let side = 0; side < radialSegments; side += 1) {
         const a = ring * columns + side;
         const b = (ring + 1) * columns + side;
-        indices.push(a, b, a + 1, b, b + 1, a + 1);
+        // In a Frenet frame, increasing angle crossed with forward travel points outward.
+        indices.push(a, a + 1, b, b, a + 1, b + 1);
       }
     }
     const result = new THREE.BufferGeometry();
@@ -513,12 +517,13 @@ export function TaperedTube({
 export function MembraneSheet({
   points,
   color,
-  opacity = 0.32,
+  opacity: originalOpacity = 0.32,
 }: {
   points: readonly AtlasPoint[];
   color: string;
   opacity?: number;
 }) {
+  const opacity = useContext(FadeTissue) ? originalOpacity * 0.22 : originalOpacity;
   const geometry = useMemo(() => {
     if (points.length < 3) throw new Error("MembraneSheet requires at least three boundary points");
     const positions = points.flatMap((point) => [...point]);

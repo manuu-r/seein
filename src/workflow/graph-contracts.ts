@@ -277,6 +277,7 @@ export const WorkflowGraphStateSchema = z.object({
   notes: z.array(AgentNoteSchema).max(128).default([]),
   preferenceProfile: UserPreferenceProfileSchema,
   steps: z.array(GuideStepSchema),
+  qaOnlyRevision: z.number().int().positive().optional(),
   finalSceneRevision: z.number().int().positive().optional(),
   finalInspection: InspectionSchema.optional(),
   qaCoverage: QaCoverageSchema.optional(),

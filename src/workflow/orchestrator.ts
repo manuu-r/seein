@@ -4,6 +4,8 @@ import { z } from "zod";
 import { SurgicalModuleCompiler } from "../atlas/module-compiler.js";
 import {
   loadAnatomicalRegistry,
+  requiredAtlasStructureIds,
+  isOperativeCloseUp,
   validateModulePlacements,
   validateRegisteredStructureFrames,
 } from "../atlas/anatomical-registry.js";
@@ -31,7 +33,7 @@ import type {
   WorkflowStage,
   ReferenceArtifact,
 } from "../contracts.js";
-import { InspectionSchema, QaCoverageSchema, QualitySupervisorStateSchema, ReferenceCandidateSchema, SceneManifestSchema } from "../contracts.js";
+import { InspectionSchema, QaCoverageSchema, QualitySupervisorStateSchema, ReferenceCandidateSchema, SceneManifestSchema, SpatialReportSchema } from "../contracts.js";
 import type { PlannerReferenceImage, WorkflowAI } from "../ai/workflow-ai.js";
 import {
   GeminiTokenBudgetExceededError,
@@ -118,7 +120,8 @@ interface ProviderOperation<T> {
   shouldRetry?: (error: unknown) => boolean;
 }
 
-function aiDestination(_provider: string): string {
+function aiDestination(provider: string): string {
+  if (provider.startsWith("openai:")) return "OpenAI Responses API";
   return "Google Gemini API";
 }
 
@@ -349,7 +352,7 @@ export class Orchestrator {
    */
   async resume(
     projectId: string,
-    options: { sequence?: number | undefined; fresh?: boolean | undefined } = {},
+    options: { sequence?: number | undefined; fresh?: boolean | undefined; qaOnlyRevision?: number | undefined } = {},
   ): Promise<WorkflowGraphState> {
     return this.withInteractionLock(projectId, async () => {
       const project = await this.projects.load(projectId);
@@ -377,6 +380,16 @@ export class Orchestrator {
       if (!stage) throw new Error(`The ${target.currentNode} checkpoint cannot be restarted automatically.`);
 
       const resumed = rewindGraphState(state, target);
+      // Persist the pin so worker recovery cannot fall through to source generation.
+      if (options.qaOnlyRevision !== undefined) {
+        if (stage !== "generation" || options.fresh || !target.researchDossier || !target.intent) {
+          throw new Error("QA-only resume requires an approved generation checkpoint and no fresh generation");
+        }
+        resumed.qaOnlyRevision = z.number().int().positive().parse(options.qaOnlyRevision);
+      }
+      if (resumed.qaOnlyRevision) {
+        resumed.guidance = `Inspecting revision ${resumed.qaOnlyRevision} without changing its source or bundle.`;
+      }
       const cleared = await this.projects.update(project, {
         status: stage === "generation" ? "planning" : "researching",
         error: undefined,
@@ -961,9 +974,9 @@ export class Orchestrator {
           round: state.researchRound,
         }),
         this.emit(currentProject, "researching", "started", {
-          parallelBranches: 4,
+          parallelBranches: this.config.AI_PROVIDER === "openai" ? 3 : 4,
           evidenceBranches: 3,
-          referenceSearches: 1,
+          referenceSearches: this.config.AI_PROVIDER === "openai" ? 0 : 1,
           round: state.researchRound,
         }),
       ]);
@@ -975,7 +988,9 @@ export class Orchestrator {
         schema: "reference-discovery-v1",
       });
       const cachedReferences = ReferenceDiscoverySchema.safeParse(await this.findCachedStepFor(currentProject.projectId, referenceKey));
-      const referencePromise = cachedReferences.success
+      const referencePromise = this.config.AI_PROVIDER === "openai"
+        ? Promise.resolve({ references: [], searchAttribution: undefined })
+        : cachedReferences.success
         ? Promise.resolve(cachedReferences.data)
         : this.withProviderRetries(
             currentProject,
@@ -1143,6 +1158,7 @@ export class Orchestrator {
         intent: state.intent,
         dossier: state.researchDossier,
         interactive: true,
+        qaOnlyRevision: startingState.qaOnlyRevision,
         qualitySessionKey: `${project.projectId}:resume-${state.resumeCount}`,
         ...(startingState.finalSceneRevision && startingState.qaCoverage && !startingState.qaCoverage.complete
           ? {
@@ -1157,7 +1173,7 @@ export class Orchestrator {
         state,
         "visual-qa",
         "running",
-        "The backend is sending every required operative-view render to Gemini and validating anatomy, laterality, topology, critical relationships, spatial invariants, and visual clarity at one accepted revision.",
+        "The backend is sending every required operative-view render to the AI provider and validating anatomy, laterality, topology, critical relationships, spatial invariants, and visual clarity at one accepted revision.",
       );
       await this.persistGraphState(result.project, state);
       if (!result.qaCoverage.complete) {
@@ -1165,14 +1181,16 @@ export class Orchestrator {
           state,
           "quality-blocked",
           "waiting",
-          "The anatomical construction is checkpointed but not complete. At least one required operative view, structure, relationship, or invariant remains unresolved, so the visualization cannot be accepted. Resume generation after reviewing the issue ledger.",
+          startingState.qaOnlyRevision
+            ? "This revision has unresolved QA checks. Its source and bundle are unchanged. Review the inspection reports before requesting changes."
+            : "The anatomical construction is checkpointed but not complete. At least one required operative view, structure, relationship, or invariant remains unresolved, so the visualization cannot be accepted. Resume generation after reviewing the issue ledger.",
           {
             waitingFor: "quality-review",
             finalSceneRevision: result.finalScene.revision,
             finalInspection: result.finalInspection,
             qaCoverage: result.qaCoverage,
             qualitySupervisor: result.qualitySupervisor,
-            qaExhausted: true,
+            qaExhausted: result.qaExhausted,
           },
         );
         await Promise.all([
@@ -1262,11 +1280,14 @@ export class Orchestrator {
       dossier?: ResearchDossier;
       interactive?: boolean;
       qualitySessionKey?: string;
+      qaOnlyRevision?: number | undefined;
       resumeQuality?: { revision: number; coverage: QaCoverage };
     } = {},
   ): Promise<WorkflowResult> {
     let project = initialProject;
     const relativeRoot = this.projects.relativeRoot(project);
+    const pinned = options.qaOnlyRevision;
+    if (pinned && (!options.research || !options.dossier)) throw new Error("QA requires the saved research");
     let supervisor = await this.initializeQualitySupervisor(project);
     try {
       await this.persistQualitySupervisor(project, supervisor);
@@ -1296,31 +1317,34 @@ export class Orchestrator {
           () => this.ai.research(project.prompt),
         );
         await this.context.storeResearch(researchKey, project.prompt, research);
-      } else if (options.research) {
+      } else if (options.research && !pinned) {
         await this.context.storeResearch(researchKey, project.prompt, research);
       }
       if (!research) throw new Error("Surgical module generation has no research brief");
-      const [referenceArtifacts] = await Promise.all([
-        this.references.collect(research, path.join(project.root, "research", "references")),
-        this.artifacts.writeJson(`${relativeRoot}/research/brief.json`, research),
-        this.artifacts.writeJson(`${relativeRoot}/research/sources.json`, research.sources),
-        this.artifacts.writeText(`${relativeRoot}/research/notes.md`, renderResearchNotes(research)),
-      ]);
+      const [referenceArtifacts] = pinned
+        ? [JSON.parse(await fs.readFile(path.join(project.root, "research/references/index.json"), "utf8")) as ReferenceArtifact[]]
+        : await Promise.all([
+            this.references.collect(research, path.join(project.root, "research", "references")),
+            this.artifacts.writeJson(`${relativeRoot}/research/brief.json`, research),
+            this.artifacts.writeJson(`${relativeRoot}/research/sources.json`, research.sources),
+            this.artifacts.writeText(`${relativeRoot}/research/notes.md`, renderResearchNotes(research)),
+          ]);
       const plannerImages = await loadPlannerReferenceImages(
         referenceArtifacts,
         options.dossier,
         this.config.PLANNER_REFERENCE_IMAGES_PER_OBJECT,
       );
       const inspectionReferenceImages = selectInspectionReferenceImages(plannerImages);
-      const reusableAtlas = await this.atlasLibrary.findRelevant(project.prompt, options.dossier);
+      const reusableAtlas = pinned ? [] : await this.atlasLibrary.findRelevant(project.prompt, options.dossier);
       await Promise.all([
-        this.artifacts.writeJson(`${relativeRoot}/research/references/index.json`, referenceArtifacts),
+        !pinned && this.artifacts.writeJson(`${relativeRoot}/research/references/index.json`, referenceArtifacts),
         this.emit(project, "researching", "completed", {
           cacheHit: researchCacheHit,
           preApprovedDossier: options.research !== undefined,
           referencesRequested: research.references.length,
           referencesDownloaded: referenceArtifacts.filter((artifact) => artifact.localPath).length,
-          referencesShownToPlanner: plannerImages.length,
+          referencesShownToPlanner: pinned ? 0 : plannerImages.length,
+          inspectionReferences: inspectionReferenceImages.length,
         }),
       ]);
 
@@ -1328,7 +1352,13 @@ export class Orchestrator {
         revision: number,
         recovery?: SurgicalModuleRecoveryContext,
       ): Promise<{ source: SurgicalModuleSource; compiled: CompiledSurgicalModule }> => {
+        if (pinned) throw new Error("Generation disabled for QA-only resume");
         let retryRecovery = recovery;
+        // All attempts for this revision share the remaining supervisor budget.
+        const remainingMs = Date.parse(supervisor.deadlineAt) - Date.now();
+        const deadlineError = new Error("Scene generation reached the workflow time limit. Resume from the approved dossier to continue.");
+        if (remainingMs <= 0) throw deadlineError;
+        const deadline = AbortSignal.timeout(remainingMs);
         supervisor = this.consumeLogicalAiCall(
           supervisor,
           recovery ? `atlas source repair ${revision}` : "initial atlas source generation",
@@ -1338,6 +1368,7 @@ export class Orchestrator {
           project,
           recovery ? "refining" : "planning",
           {
+            shouldRetry: () => !deadline.aborted,
             label: recovery ? `Repair and compile surgical module revision ${revision}` : "Generate and compile surgical atlas module",
             provider: `${this.ai.moduleIdentity} + ${this.atlasCompiler.identity}`,
             destination: `${aiDestination(this.ai.moduleIdentity)} → isolated browser bundle`,
@@ -1357,6 +1388,7 @@ export class Orchestrator {
             }),
           },
           async () => {
+            if (deadline.aborted) throw deadlineError;
             const source = SurgicalModuleSourceSchema.parse(await this.ai.generateSurgicalModule(
               project.prompt,
               research!,
@@ -1365,7 +1397,10 @@ export class Orchestrator {
               plannerImages,
               reusableAtlas,
               retryRecovery,
-            ));
+              deadline,
+            ).catch((error) => {
+              throw deadline.aborted ? deadlineError : error;
+            }));
             try {
               validateSurgicalModuleAgainstDossier(source, options.dossier);
               validateModulePlacements(
@@ -1393,11 +1428,15 @@ export class Orchestrator {
       };
 
       project = await this.stage(project, "planning");
-      let currentRevision = options.resumeQuality?.revision ?? 1;
+      let currentRevision = pinned ?? options.resumeQuality?.revision ?? 1;
       let source: SurgicalModuleSource;
       let compiled: CompiledSurgicalModule;
       let built: { source: SurgicalModuleSource; compiled: CompiledSurgicalModule };
-      if (options.resumeQuality) {
+      const savedScene = pinned ? await loadPinnedScene(project, pinned, this.artifacts, relativeRoot) : undefined;
+      if (savedScene) {
+        compiled = savedScene.scene.module;
+        source = savedScene.source;
+      } else if (options.resumeQuality) {
         const revisionName = `revision-${padRevision(currentRevision)}`;
         const [definitionJson, sourceText, compiledJson] = await Promise.all([
           fs.readFile(path.join(project.root, "module", "definition.json"), "utf8"),
@@ -1430,8 +1469,8 @@ export class Orchestrator {
         compiled = built.compiled;
       }
       await Promise.all([
-        this.artifacts.writeJson(`${relativeRoot}/module/definition.json`, source.definition),
-        this.artifacts.writeJson(`${relativeRoot}/module/compiled.json`, compiled),
+        !pinned && this.artifacts.writeJson(`${relativeRoot}/module/definition.json`, source.definition),
+        !pinned && this.artifacts.writeJson(`${relativeRoot}/module/compiled.json`, compiled),
         this.emit(project, "planning", "completed", {
           generator: this.ai.moduleIdentity,
           compiler: this.atlasCompiler.identity,
@@ -1439,18 +1478,19 @@ export class Orchestrator {
           steps: source.definition.steps.length,
           qaViews: source.definition.qaViews.length,
           importedAssets: 0,
-          resumedRevision: options.resumeQuality?.revision ?? null,
+          resumedRevision: pinned ?? options.resumeQuality?.revision ?? null,
+          qaOnly: Boolean(pinned),
         }),
       ]);
 
       project = await this.stage(project, "assembling");
-      const initialScene = surgicalModuleManifest(project.projectId, compiled);
+      const initialScene = savedScene?.scene ?? surgicalModuleManifest(project.projectId, compiled);
       let currentScene = initialScene;
-      let currentManifest = await this.storeScene(project, currentScene);
-      let currentSpatial = emptyModuleSpatialReport(currentScene.revision);
+      let currentManifest = savedScene?.manifest ?? await this.storeScene(project, currentScene);
+      let currentSpatial = savedScene?.spatial ?? emptyModuleSpatialReport(currentScene.revision);
       await Promise.all([
-        this.artifacts.writeJson(`${relativeRoot}/qa/spatial-revision-${padRevision(currentScene.revision)}.json`, currentSpatial),
-        this.context.storeSpatial(project.projectId, currentScene.revision, currentSpatial),
+        !pinned && this.artifacts.writeJson(`${relativeRoot}/qa/spatial-revision-${padRevision(currentScene.revision)}.json`, currentSpatial),
+        !pinned && this.context.storeSpatial(project.projectId, currentScene.revision, currentSpatial),
         this.emit(project, "assembling", "completed", {
           revision: currentScene.revision,
           moduleUrl: compiled.viewerUrl,
@@ -1462,13 +1502,14 @@ export class Orchestrator {
       let targets = buildQaTargets(currentScene, this.config.WORKFLOW_MAX_QA_TARGETS);
       const targetIds = new Set(targets.map((target) => target.id));
       const passedTargetIds = new Set(
-        (options.resumeQuality?.coverage.passedTargetIds ?? []).filter((targetId) => targetIds.has(targetId)),
+        (pinned ? [] : options.resumeQuality?.coverage.passedTargetIds ?? []).filter((targetId) => targetIds.has(targetId)),
       );
       let targetIndex = targets.findIndex((target) => !passedTargetIds.has(target.id));
       if (targetIndex < 0) targetIndex = 0;
       let currentTarget = targets[targetIndex]!;
       let inspectionCount = 0;
-      let refinements = options.resumeQuality?.coverage.refinements ?? 0;
+      let refinements = pinned ? 0 : options.resumeQuality?.coverage.refinements ?? 0;
+      let firstFailure: { inspection: Inspection; gate: QualityGateResult } | undefined;
       let finalInspection: Inspection | null = null;
       let finalVerdict: Inspection["verdict"] = "fix";
       supervisor = QualitySupervisorStateSchema.parse({
@@ -1577,7 +1618,7 @@ export class Orchestrator {
           try {
             return await this.renderQaTarget(project, currentScene, currentManifest, currentTarget, relativeRoot, kind);
           } catch (error) {
-            if (!await recoverRendererFailure(error)) throw error;
+            if (pinned || !await recoverRendererFailure(error)) throw error;
             project = await this.stage(project, kind === "initial" ? "rendering_initial" : "rendering_final");
           }
         }
@@ -1683,10 +1724,12 @@ export class Orchestrator {
           }),
         ]);
 
-        if (qualityGate.passed) {
-          passedTargetIds.add(currentTarget.id);
-          targetIndex = targets.findIndex((target) => !passedTargetIds.has(target.id));
-          if (targetIndex < 0) break;
+        if (qualityGate.passed || pinned) {
+          if (qualityGate.passed) passedTargetIds.add(currentTarget.id);
+          else firstFailure ??= { inspection, gate: qualityGate };
+          // A fixed-revision audit visits every target once, even after a failure.
+          targetIndex = pinned ? targetIndex + 1 : targets.findIndex((target) => !passedTargetIds.has(target.id));
+          if (targetIndex < 0 || targetIndex >= targets.length) break;
           currentTarget = targets[targetIndex]!;
           supervisor = QualitySupervisorStateSchema.parse({
             ...supervisor,
@@ -1789,7 +1832,11 @@ export class Orchestrator {
         await this.context.storeRender(project.projectId, 1, initialRender.path, initialRender.sha256, "final");
       }
       if (!finalInspection) finalInspection = budgetExhaustedInspection(supervisor);
-      const finalQualityGate = evaluateQualityGate(finalInspection, currentSpatial, currentRender.capture.browserErrors, this.config);
+      if (firstFailure) {
+        finalInspection = firstFailure.inspection;
+        finalVerdict = "fix";
+      }
+      const finalQualityGate = firstFailure?.gate ?? evaluateQualityGate(finalInspection, currentSpatial, currentRender.capture.browserErrors, this.config);
       const coverageComplete = passedTargetIds.size === targets.length && finalQualityGate.passed;
       const acceptedLibraryEntry = coverageComplete
         ? await this.atlasLibrary.storeAccepted({
@@ -1804,6 +1851,7 @@ export class Orchestrator {
         ...supervisor,
         status: coverageComplete
           ? "complete"
+          : pinned && inspectionCount === targets.length ? "reviewed"
           : qualitySupervisorBudgetStatus(supervisor, this.config) === "running"
             ? "action-exhausted"
             : qualitySupervisorBudgetStatus(supervisor, this.config),
@@ -1842,7 +1890,7 @@ export class Orchestrator {
           : "awaiting_quality",
         finalRevision: currentRevision,
         finalQaVerdict: finalVerdict,
-        qaExhausted: !qaCoverage.complete,
+        qaExhausted: !qaCoverage.complete && supervisor.status !== "reviewed",
       });
       const outcomeStage: WorkflowStage = qaCoverage.complete
         ? options.interactive ? "awaiting_feedback" : "completed"
@@ -1867,7 +1915,7 @@ export class Orchestrator {
         finalScene: currentScene,
         finalInspection,
         qaCoverage,
-        qaExhausted: !qaCoverage.complete,
+        qaExhausted: !qaCoverage.complete && supervisor.status !== "reviewed",
         qualitySupervisor: supervisor,
         viewerUrl: this.viewerUrl(currentManifest.url),
       };
@@ -1951,11 +1999,17 @@ export class Orchestrator {
     const operationId = `${project.runId.slice(0, 8)}-${++this.operationSequence}`;
     const operationStartedAt = Date.now();
     const maxAttempts = call.maxAttempts ?? this.config.WORKFLOW_PROVIDER_RETRIES;
-    const geminiLedger = call.destination.includes("Google Gemini API")
+    const openAI = call.provider.startsWith("openai:");
+    const action = openAI
+      ? call.action.replace("models.generateContent", "responses.create").replace("Google Search", "web search")
+      : call.action;
+    const geminiLedger = openAI || call.destination.includes("Google Gemini API")
       ? await this.getGeminiUsageLedger(project)
       : undefined;
     let lastError: unknown;
+    let attempts = 0;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      attempts = attempt;
       const attemptStartedAt = Date.now();
       await this.emit(
         project,
@@ -1966,7 +2020,7 @@ export class Orchestrator {
           label: call.label,
           provider: call.provider,
           destination: call.destination,
-          action: call.action,
+          action,
           attempt,
           maxAttempts,
           ...call.detail,
@@ -1989,14 +2043,14 @@ export class Orchestrator {
             label: call.label,
             provider: call.provider,
             destination: call.destination,
-          action: call.action,
+          action,
           attempt,
           maxAttempts,
             durationMs: Date.now() - attemptStartedAt,
             totalDurationMs: Date.now() - operationStartedAt,
             ...call.detail,
             ...resultDetail,
-            ...(geminiLedger ? geminiLedger.detail() : {}),
+            ...(geminiLedger ? { ...geminiLedger.detail(), aiProvider: this.config.AI_PROVIDER } : {}),
           },
           {
             kind: "operation",
@@ -2022,7 +2076,7 @@ export class Orchestrator {
             label: call.label,
             provider: call.provider,
             destination: call.destination,
-          action: call.action,
+          action,
           attempt,
           maxAttempts,
             durationMs: Date.now() - attemptStartedAt,
@@ -2030,7 +2084,7 @@ export class Orchestrator {
             ...(failed ? {} : { retryInMs: delay }),
             ...describeError(error),
             ...call.detail,
-            ...(geminiLedger ? geminiLedger.detail() : {}),
+            ...(geminiLedger ? { ...geminiLedger.detail(), aiProvider: this.config.AI_PROVIDER } : {}),
             ...(!retryAllowed ? { retrySuppressed: true } : {}),
           },
           {
@@ -2047,7 +2101,7 @@ export class Orchestrator {
     }
     const message = lastError instanceof Error ? lastError.message : String(lastError);
     if (lastError instanceof ScreenshotCaptureError || lastError instanceof GeminiTokenBudgetExceededError) throw lastError;
-    throw new Error(`${call.label} failed after ${maxAttempts} attempts: ${message}`, {
+    throw new Error(`${call.label} failed after ${attempts} attempt${attempts === 1 ? "" : "s"}: ${message}`, {
       cause: lastError,
     });
   }
@@ -2267,6 +2321,38 @@ export class Orchestrator {
   }
 }
 
+
+/** Load the recorded artifacts directly. Never substitute a newer revision or recompile. */
+export async function loadPinnedScene(
+  project: Pick<ProjectRecord, "projectId" | "root">,
+  revision: number,
+  artifacts: ArtifactStore,
+  relativeRoot: string,
+) {
+  const tag = `revision-${padRevision(revision)}`;
+  const key = `${relativeRoot}/scene/${tag}.json`;
+  const manifest = await artifactFromExisting(artifacts.absolutePath(key), key, artifacts);
+  const scene = SceneManifestSchema.parse(JSON.parse(await fs.readFile(manifest.path, "utf8")));
+  const compiled = scene.module;
+  const moduleRoot = `${relativeRoot}/module/${tag}`;
+  if (scene.projectId !== project.projectId || scene.revision !== revision || compiled.revision !== revision ||
+      compiled.viewerUrl !== artifacts.publicUrl(`${moduleRoot}/index.html`) ||
+      compiled.bundleUrl !== artifacts.publicUrl(`${moduleRoot}/module.js`) ||
+      compiled.sourceUrl !== artifacts.publicUrl(`${moduleRoot}/scene.tsx`)) {
+    throw new Error("QA revision or artifact location does not match the requested scene");
+  }
+  const sourceText = await fs.readFile(artifacts.absolutePath(`${moduleRoot}/scene.tsx`), "utf8");
+  if (sha256(Buffer.from(sourceText)) !== compiled.sourceSha256 ||
+      !await validFile(artifacts.absolutePath(`${moduleRoot}/module.js`), compiled.bundleSha256)) {
+    throw new Error("QA stopped because saved source or bundle failed hash verification");
+  }
+  const source = SurgicalModuleSourceSchema.parse({ definition: compiled.definition, source: sourceText });
+  const spatial = SpatialReportSchema.parse(JSON.parse(
+    await fs.readFile(path.join(project.root, "qa", `spatial-${tag}.json`), "utf8"),
+  ));
+  if (spatial.sceneRevision !== revision) throw new Error("QA spatial report revision mismatch");
+  return { scene, source, manifest, spatial };
+}
 
 async function validFile(filePath: string, expectedSha256: string): Promise<boolean> {
   try {
@@ -2583,9 +2669,8 @@ function validateProcedureAtlasContract(prompt: string, module: SurgicalModuleSo
     );
   }
 
-  const normalized = prompt.toLowerCase();
-  const rightHepatobiliary = /(?:right hepatic|hepatic hilum|cholecyst|gallbladder|calot)/.test(normalized);
-  if (!rightHepatobiliary) return;
+  const requiredStructureIds = requiredAtlasStructureIds(prompt);
+  if (!requiredStructureIds.length) return;
   if (/\bHepatobiliaryAtlas\b/.test(module.source)) {
     throw new Error(
       "Hepatobiliary target anatomy must be generated from registered placements and research, not rendered from the fixed HepatobiliaryAtlas reference aggregate",
@@ -2601,20 +2686,6 @@ function validateProcedureAtlasContract(prompt: string, module: SurgicalModuleSo
   if (missing.length > 0) {
     throw new Error(`Right hepatobiliary modules must render the calibrated atlas frames: missing ${missing.join(", ")}`);
   }
-  const requiredStructureIds = [
-    "liver",
-    "gallbladder",
-    "gallbladder-neck",
-    "cystic-duct",
-    "common-hepatic-duct",
-    "common-bile-duct",
-    "cystic-artery",
-    "hepatocystic-triangle",
-    "rouviere-sulcus",
-    "right-hepatic-artery",
-    "portal-vein",
-    "porta-hepatis",
-  ];
   const representedStructureIds = new Set(module.definition.structures.map((structure) => structure.id));
   const missingStructures = requiredStructureIds.filter((structureId) => !representedStructureIds.has(structureId));
   if (missingStructures.length > 0) {
@@ -2643,9 +2714,7 @@ function validateProcedureAtlasContract(prompt: string, module: SurgicalModuleSo
   if (requiredViews.length < 3) {
     throw new Error("Right hepatobiliary modules require at least three QA views: orientation plus two operative close-ups");
   }
-  const operativeViews = requiredViews.filter((view) =>
-    /(?:subhepatic|operative|calot|cystic|critical|cvs|portal|danger|hilum)/i.test(view.label),
-  );
+  const operativeViews = requiredViews.filter(isOperativeCloseUp);
   const distantViews = operativeViews.filter((view) => {
     const step = module.definition.steps.find((candidate) => candidate.id === view.stepId);
     if (!step) return true;

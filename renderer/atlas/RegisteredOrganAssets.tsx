@@ -1,5 +1,6 @@
+import { FadeTissue } from "./AnatomyVisibility";
 import { useLoader } from "@react-three/fiber";
-import { useEffect, useMemo } from "react";
+import { useContext, useEffect, useMemo } from "react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
@@ -10,7 +11,7 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
  * pathology, exposure, tissue planes, instruments, states, and cameras.
  */
 export function CalibratedLiverSurface({
-  opacity = 1,
+  opacity: originalOpacity = 1,
   color = "#6e2c24",
   portaColor = "#3c1514",
   roughness = 0.5,
@@ -22,6 +23,7 @@ export function CalibratedLiverSurface({
   roughness?: number;
   clearcoat?: number;
 }) {
+  const opacity = useContext(FadeTissue) ? originalOpacity * 0.22 : originalOpacity;
   const gltf = useLoader(GLTFLoader, "/viewer/models/VH_M_Liver.glb");
   const prepared = useMemo(() => {
     const scene = gltf.scene.clone(true);

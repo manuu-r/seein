@@ -8,9 +8,9 @@ The runtime has one scene path:
 2. run three grounded medical research perspectives and collect structure-specific reference images;
 3. require review of the evidence dossier;
 4. retrieve stable human/anatomical registrations and relevant accepted placements;
-5. ask Gemini for complete request-specific TSX source against `@seein/atlas`;
+5. ask the configured model for complete request-specific TSX source against `@seein/atlas`;
 6. validate placement metadata, constrain imports, typecheck, and bundle the source;
-7. render every required view with Playwright and send the real PNG to Gemini;
+7. render every required view with Playwright and send the real PNG to the model;
 8. replace the complete source on failure and accept it only when all views pass one revision;
 9. promote accepted placement/size metadata to the reusable anatomy library.
 
@@ -29,19 +29,20 @@ Stable registration is deliberately separate from morphology. Each prompt produc
 
 ## Run locally
 
-Requirements: Docker, Docker Compose, a Gemini API key, and internet access. The
-workflow calls Gemini live; there is no offline or mock mode.
+The app, database and renderer run locally. The AI workflow requires internet
+access and sends prompts, research, scene data and images to the selected provider.
+The example uses OpenAI. Keep API keys in the local, ignored `.env` file.
 
 ```bash
-git clone https://github.com/manuu-r/seein.git
-cd seein
 cp .env.example .env
 ```
 
-Set `GEMINI_API_KEY` in `.env`. To run without downloaded reference images, also
-set `REFERENCE_SEARCH_DRIVER=none`; grounded textual research still runs and no
-Firecrawl key is needed. To exercise the full image-grounded path instead, set
-`FIRECRAWL_API_KEY` and leave the driver at its default.
+Set `OPENAI_API_KEY` and `FIRECRAWL_API_KEY` in `.env`. OpenAI handles web
+research, planning, code generation and visual review. Firecrawl finds reference
+images. With `REFERENCE_SEARCH_DRIVER=none`, you can test clarification and
+text research, but fresh OpenAI dossiers cannot pass the image coverage check.
+To use Gemini instead, set `AI_PROVIDER=gemini` and `GEMINI_API_KEY`.
+Existing configurations without `AI_PROVIDER` continue to use Gemini.
 
 ```bash
 docker compose up --build
@@ -60,8 +61,8 @@ The run then moves through five stages, streamed live:
 
 1. **Clarify** — anatomy, laterality, approach, variation, audience, and teaching goal.
 2. **Research dossier** — three grounded medical research perspectives run in parallel and are synthesized into object studies, spatial relationships, contradictions, and readiness gaps. The dossier must be approved before generation starts.
-3. **Generation** — Gemini writes a complete React Three Fiber module against `@seein/atlas`. Placement, scale, and laterality are validated against the registered anatomical model, imports are constrained, and the source is typechecked and bundled.
-4. **Visual QA** — Chromium renders every required view and the real PNG is sent back to Gemini for inspection against the approved intent. A failure requests replacement source, and all views must pass again at that same revision.
+3. **Generation** — The model writes a complete React Three Fiber module against `@seein/atlas`. Placement, scale, and laterality are validated against the registered anatomical model, imports are constrained, and the source is typechecked and bundled.
+4. **Visual QA** — Chromium renders every required view and the real PNG is sent back to the model for inspection against the approved intent. A failure requests replacement source, and all views must pass again at that same revision.
 5. **Accepted scene** — explore the result in the viewer and step through the procedure. Accepted placement metadata is promoted to the reusable anatomy library.
 
 A run is bounded by `WORKFLOW_MAX_RUNTIME_MINUTES` (default 30) along with limits

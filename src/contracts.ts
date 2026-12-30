@@ -173,6 +173,7 @@ export const QualitySupervisorStatusSchema = z.enum([
   "complete",
   "time-exhausted",
   "action-exhausted",
+  "reviewed",
   "api-exhausted",
 ]);
 

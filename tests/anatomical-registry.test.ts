@@ -4,6 +4,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   loadAnatomicalRegistry,
+  requiredAtlasStructureIds,
+  isOperativeCloseUp,
   validateModulePlacements,
   validateRegisteredStructureFrames,
 } from "../src/atlas/anatomical-registry.js";
@@ -170,4 +172,22 @@ describe("anatomical registration library", () => {
     expect(await fs.readFile(path.join(root, "library/anatomy/modules", stored.key, "scene.tsx"), "utf8"))
       .toContain("export default");
   });
+});
+
+it("shares the exact hepatobiliary authoring checklist with the atlas validator", () => {
+  const ids = requiredAtlasStructureIds("Laparoscopic Cholecystectomy");
+  expect(new Set(ids).size).toBe(12);
+  expect(ids).toEqual(expect.arrayContaining(["gallbladder-neck", "portal-vein", "porta-hepatis"]));
+  const registry = loadAnatomicalRegistry();
+  for (const id of ids) {
+    expect(registry.structures.find(entry => entry.id === id)?.frameId).toBe("right-upper-quadrant");
+  }
+  expect(requiredAtlasStructureIds("Left inguinal region")).toEqual([]);
+});
+
+it("keeps regional orientation separate from mandatory magnified views", () => {
+  expect(isOperativeCloseUp({ id: "qa-ruq-regional-orientation", label: "Operative hilum orientation" })).toBe(false);
+  expect(isOperativeCloseUp({ id: "qa-whole-patient-overview", label: "Operative context" })).toBe(false);
+  expect(isOperativeCloseUp({ id: "qa-hilum", label: "Operative orientation" })).toBe(true);
+  expect(isOperativeCloseUp({ id: "qa-cvs", label: "Critical view" })).toBe(true);
 });

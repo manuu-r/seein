@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { isCloseCutaway } from "../renderer/atlas/AnatomyVisibility.js";
 import { resolveAtlasRenderProfile } from "../renderer/atlas/AtlasModuleHost.js";
 
 describe("atlas render profile", () => {
@@ -22,4 +23,11 @@ describe("atlas render profile", () => {
       preserveDrawingBuffer: false,
     });
   });
+});
+
+it("isolates only close cutaways and measures distance relative to the target", () => {
+  const camera = { position: [5, 4, 3], target: [5, 4, 0], fov: 38 } as const;
+  expect(isCloseCutaway({ camera, transparentPatient: true })).toBe(true);
+  expect(isCloseCutaway({ camera, transparentPatient: false })).toBe(false);
+  expect(isCloseCutaway({ camera: { ...camera, target: [0, 0, 0] }, transparentPatient: true })).toBe(false);
 });

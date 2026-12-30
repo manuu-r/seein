@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { SurgicalModuleCompiler, validateGeneratedModuleSource } from "../src/atlas/module-compiler.js";
+import { loadPinnedScene } from "../src/workflow/orchestrator.js";
 import { LocalArtifactStore } from "../src/storage/artifact-store.js";
 
 const temporaryRoots: string[] = [];
@@ -137,4 +138,38 @@ describe("SurgicalModuleCompiler", () => {
     await expect(compiler.compile("projects/test", 1, { definition, source: invalidSource }))
       .rejects.toThrow(/failed TypeScript validation/);
   });
+});
+
+it("verifies the pinned QA artifacts and refuses mismatched source, bundle or revision", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "seein-pinned-"));
+  temporaryRoots.push(root);
+  const store = new LocalArtifactStore(root, "http://localhost:8787");
+  const folder = "projects/test";
+  const prefix = folder + "/module/revision-003/";
+  const tsx = await store.writeText(prefix + "scene.tsx", source());
+  const js = await store.writeText(prefix + "module.js", "console.log('saved bundle')");
+  const time = new Date().toISOString();
+  await store.writeJson(folder + "/scene/revision-003.json", {
+    schemaVersion: "1.0", projectId: "test", sceneId: "test-003", revision: 3, title: definition.title,
+    environment: { background: "#000000", groundColor: "#000000", groundSize: 10 },
+    camera: definition.steps[0]!.camera, lights: [], objects: [], relationships: [],
+    states: [{ id: "overview", label: "Overview", objective: "Inspect" }], transitions: [], generatedAt: time,
+    module: {
+      schemaVersion: "1.0", revision: 3, definition, generatedAt: time,
+      viewerUrl: store.publicUrl(prefix + "index.html"), sourceUrl: tsx.url, bundleUrl: js.url,
+      sourceSha256: tsx.sha256, bundleSha256: js.sha256,
+    },
+  });
+  await store.writeJson(folder + "/qa/spatial-revision-003.json", {
+    schemaVersion: "2.0", analyzer: "test", sceneRevision: 3, generatedAt: time,
+    sceneBounds: { min: [0,0,0], max: [0,0,0] }, objects: [], issues: [],
+  });
+  const load = (revision = 3) => loadPinnedScene({ projectId: "test", root: store.absolutePath(folder) }, revision, store, folder);
+  expect((await load()).source.source).toBe(source());
+  await expect(load(2)).rejects.toThrow();
+  await fs.appendFile(tsx.path, "changed");
+  await expect(load()).rejects.toThrow(/hash verification/);
+  await fs.writeFile(tsx.path, source());
+  await fs.appendFile(js.path, "changed");
+  await expect(load()).rejects.toThrow(/hash verification/);
 });

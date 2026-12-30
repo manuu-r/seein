@@ -148,12 +148,13 @@ app.get<{ Params: { projectId: string } }>("/api/projects/:projectId/checkpoints
   return { checkpoints: await services.orchestrator.listCheckpoints(project.projectId) };
 });
 
-app.post<{ Params: { projectId: string }; Body: { sequence?: number; fresh?: boolean } }>(
+app.post<{ Params: { projectId: string }; Body: { sequence?: number; fresh?: boolean; qaOnlyRevision?: number } }>(
   "/api/projects/:projectId/resume",
   async (request, reply) => {
     const state = await services.orchestrator.resume(request.params.projectId, {
       sequence: typeof request.body?.sequence === "number" ? request.body.sequence : undefined,
       fresh: request.body?.fresh === true,
+      qaOnlyRevision: request.body?.qaOnlyRevision,
     });
     return reply.code(202).send({ state });
   },
@@ -196,7 +197,7 @@ app.log.info(
     listen: `${config.HOST}:${config.PORT}`,
     publicUrl: config.PUBLIC_BASE_URL,
     drivers: {
-      ai: "gemini",
+      ai: config.AI_PROVIDER,
       renderer: "generated-r3f + playwright",
       references: config.REFERENCE_SEARCH_DRIVER,
       context: config.CONTEXT_DRIVER,

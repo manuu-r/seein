@@ -92,6 +92,35 @@ const AnatomicalRegistrySchema = z.object({
 
 export type AnatomicalRegistry = z.infer<typeof AnatomicalRegistrySchema>;
 
+const HEPATOBILIARY_IDS = [
+  "liver",
+  "gallbladder",
+  "gallbladder-neck",
+  "cystic-duct",
+  "common-hepatic-duct",
+  "common-bile-duct",
+  "cystic-artery",
+  "hepatocystic-triangle",
+  "rouviere-sulcus",
+  "right-hepatic-artery",
+  "portal-vein",
+  "porta-hepatis",
+] as const;
+
+// Keep the author's checklist identical to the validator's procedure-specific IDs.
+export function requiredAtlasStructureIds(prompt: string): readonly string[] {
+  return /(?:right hepatic|hepatic hilum|cholecyst|gallbladder|calot)/i.test(prompt)
+    ? HEPATOBILIARY_IDS
+    : [];
+}
+
+/** Overview titles may name the operative region without being close-ups. */
+export function isOperativeCloseUp(view: { id: string; label: string }): boolean {
+  const id = view.id.replace(/[-_]+/g, " ");
+  if (/\b(?:regional|whole patient|whole body) (?:orientation|overview)\b/i.test(id)) return false;
+  return /(?:subhepatic|operative|calot|cystic|critical|cvs|portal|danger|hilum)/i.test(view.label);
+}
+
 let cachedRegistry: AnatomicalRegistry | undefined;
 
 export function loadAnatomicalRegistry(): AnatomicalRegistry {

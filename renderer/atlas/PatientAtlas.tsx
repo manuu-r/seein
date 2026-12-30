@@ -1,6 +1,8 @@
 // @ts-nocheck -- Imported from the working surgical-atlas reference. It is
 // compiled by esbuild; the source project intentionally uses looser indexed
 // access checks than SeeIn's server packages.
+import { useContext } from "react";
+import { IsolateOperativeField } from "./AnatomyVisibility";
 import { Canvas, useFrame, useLoader, useThree } from "@react-three/fiber";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -1375,6 +1377,7 @@ export function PatientOperatingContext({
   transparentOpacity?: number;
   torsoAlpha?: number;
 }) {
+  if (useContext(IsolateOperativeField)) return null;
   const effectiveDrapeOpacity = transparent ? Math.min(drapeOpacity, 0.08) : drapeOpacity;
   return (
     <group rotation={[-0.13, 0.035, 0]}>

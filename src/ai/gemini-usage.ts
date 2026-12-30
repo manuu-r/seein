@@ -26,7 +26,7 @@ export class GeminiTokenBudgetExceededError extends Error {
     readonly limitTokens: number,
   ) {
     super(
-      `Gemini token budget reached for this project (${usedTokens.toLocaleString()} of ${limitTokens.toLocaleString()} metered tokens).`,
+      `AI token budget reached for this project (${usedTokens.toLocaleString()} of ${limitTokens.toLocaleString()} metered tokens).`,
     );
     this.name = "GeminiTokenBudgetExceededError";
   }

@@ -5,8 +5,8 @@ services:
     # Current LTS line; receives 26.3 patch updates without jumping stable branches.
     image: clickhouse/clickhouse-server:26.3
     ports:
-      - "8123:8123"
-      - "9000:9000"
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
     environment:
       CLICKHOUSE_DB: seein
       CLICKHOUSE_USER: default
@@ -25,11 +25,11 @@ services:
       context: .
       dockerfile: docker/core.Dockerfile
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
     env_file:
       - path: .env
         required: false
-    # These override .env. The runtime has one generation path: Gemini writes R3F
+    # These override .env. The configured model writes R3F
     # source, the backend compiles it, and Playwright renders it.
     environment:
       HOST: 0.0.0.0
